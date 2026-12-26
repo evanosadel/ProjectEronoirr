@@ -25,6 +25,9 @@ MATCH_TIME = int(os.environ.get('GOLGE_MAC_SURE', '180'))
 MATCH_VOID = float(os.environ.get('GOLGE_MAC_SAYILMAZ', '60'))   # bundan kısa süren maçta terk puan yazdırmaz (karsi_hamle.json · puan.terkSayilmaz)
 HARITA_SAYI = 8            # 0-7 arena haritaları; 8 = rastgele (oyundaki menüyle aynı numaralar)
 MODLAR = {'takim': MAX_PLAYERS, 'teke': 2}   # oda türü -> en çok oyuncu; 'teke' 10 turluk 1v1
+MODLAR.update(test=6, kolezyum=2)
+SECIM_HARITA, SECIM_KAHRAMAN, SECIM_HAZIR = [float(x) for x in os.environ.get('GOLGE_SECIM', '14,20,4').split(',')]
+KOLEZYUM_SURE, KOLEZYUM_HEDEF = 180, 2
 TUR_SAYI = 10
 TUR_PUAN = {10: 3}         # son tur 3 puan, ötekiler 1
 # 1v1 süreleri: hazırlık, geri sayım, dövüş, tur arası (saniye)
@@ -41,7 +44,7 @@ mimetypes.add_type('text/css', '.css')
 
 
 class Client:
-    __slots__ = ('id', 'ws', 'name', 'hero', 'room', 'x', 'z', 'hello', 'closed', 'wid', 'look', 'emo_t', 'own_duel', 'lig_t')
+    __slots__ = ('id', 'ws', 'name', 'hero', 'room', 'x', 'z', 'hello', 'closed', 'wid', 'look', 'emo_t', 'own_duel', 'lig_t', 'meydan')
 
     def __init__(self, ws):
         self.id = secrets.token_hex(4)
@@ -58,6 +61,7 @@ class Client:
         self.emo_t = 0.0
         self.own_duel = 0.0
         self.lig_t = {}
+        self.meydan = None   # (kime, ne zaman) kolezyum düellosu daveti
 
     async def send(self, obj):
         if self.closed:
@@ -125,10 +129,15 @@ def room_public(room):
             'mod': room['mod'], 'harita': oda_haritasi(room), 'oy': room['oy'], 'enCok': MODLAR[room['mod']]}
 
 
-def oda_haritasi(room):
-    """Maçta oynanacak harita. Seçimler oyuncu başına 'oy' içinde tutulur; şimdilik yalnız oda sahibininki geçer.
-    Harita oylaması geldiğinde yalnız bu işlev ve 'harita' iletisindeki sahip denetimi değişecek."""
-    room['harita'] = room['oy'].get(room['host'], room['harita'])
+def oda_haritasi(room, kura=False):
+    """En çok oy alan harita. Eşitlikte lobide şimdiki seçim durur; seçim ekranı bitince kura çekilir."""
+    say = {}
+    for v in room['oy'].values():
+        say[v] = say.get(v, 0) + 1
+    if say:
+        en = max(say.values())
+        ust = sorted(h for h, n in say.items() if n == en)
+        room['harita'] = rng.choice(ust) if kura else room['harita'] if room['harita'] in ust else ust[0]
     return room['harita']
 
 
@@ -144,8 +153,10 @@ def hazir_olmayan(room):
 def rooms_public():
     out = []
     for r in rooms.values():
+        if r['mod'] == 'kolezyum':
+            continue
         ps = room_players(r)
-        out.append({'code': r['code'], 'state': r['state'], 'mod': r['mod'], 'enCok': MODLAR[r['mod']], 'count': len(ps), 'names': [p['name'] for p in ps]})
+        out.append({'code': r['code'], 'state': 'lobby' if r['state'] == 'lobby' else 'play', 'mod': r['mod'], 'enCok': MODLAR[r['mod']], 'count': len(ps), 'names': [p['name'] for p in ps]})
     return out
 
 
@@ -210,7 +221,7 @@ def leave_room(c):
     else:
         if room['host'] == c.id:
             room['host'] = room['order'][0]
-        if len(room['players']) == 1:
+        if len(room['players']) == 1 and room['mod'] != 'test' and room['state'] != 'secim':
             room['state'] = 'lobby'
             for p in room['players'].values():
                 p['ready'] = False
@@ -227,9 +238,10 @@ def mac_basla(room):
     ps = room_players(room)
     wid = [clients[p['id']].wid for p in ps if p['id'] in clients]
     mac = {'id': secrets.token_hex(8), 'team': {p['id']: p['team'] for p in ps}, 'sayi': {p['id']: [0, 0] for p in ps},
-           'cikan': {}, 'mod': room['mod'], 't0': time.monotonic(), 'son': None,
+           'cikan': {}, 'mod': room['mod'],
+           'sure': {'test': 3600, 'kolezyum': KOLEZYUM_SURE}.get(room['mod'], MATCH_TIME), 'hedef': {'test': 9999, 'kolezyum': KOLEZYUM_HEDEF}.get(room['mod'], MATCH_TARGET), 't0': time.monotonic(), 'son': None,
            # aynı tarayıcının iki sekmesi birbirine puan kazandıramaz
-           'puan': None not in wid and len(set(wid)) == len(ps)}
+           'puan': room['mod'] in ('takim', 'teke') and None not in wid and len(set(wid)) == len(ps)}
     maclar[mac['id']] = mac
     while len(maclar) > MAC_SAKLA:
         maclar.pop(next(iter(maclar)))
@@ -243,7 +255,7 @@ def mac_kalan(mac):
 
 
 async def mac_saati(mac):
-    await asyncio.sleep(MATCH_TIME)
+    await asyncio.sleep(mac['sure'])
     k = [sum(v[0] for i, v in mac['sayi'].items() if mac['team'][i] == t) for t in (0, 1)]
     await mac_bitir(mac, -1 if k[0] == k[1] else 0 if k[0] > k[1] else 1, 'sure')
 
@@ -256,6 +268,7 @@ async def mac_bitir(mac, kazanan, neden):
     if mac['saat'] is not asyncio.current_task():
         mac['saat'].cancel()
     await broadcast(mac['son'], only=mac_kalan(mac))
+    await kolez_bitir(mac, kazanan)
 
 
 async def mac_oldu(mac, olen, by, tn=None):
@@ -272,8 +285,8 @@ async def mac_oldu(mac, olen, by, tn=None):
     if sayildi:
         mac['sayi'][by][0] += 1
     await broadcast({'t': 'skor', 'id': mac['id'], 'sayi': mac['sayi'], 'by': by if sayildi else None, 'olen': olen,
-                     'kalan': round(MATCH_TIME - (time.monotonic() - mac['t0']), 1)}, only=mac_kalan(mac))
-    if sayildi and mac['sayi'][by][0] >= MATCH_TARGET:
+                     'kalan': round(mac['sure'] - (time.monotonic() - mac['t0']), 1)}, only=mac_kalan(mac))
+    if sayildi and mac['sayi'][by][0] >= mac['hedef']:
         await mac_bitir(mac, mac['team'][by], 'hedef')
 
 
@@ -328,6 +341,135 @@ async def teke_hazir(mac, cid):
         mac['olay'].set()
 
 
+# ---------- seçim ekranı: harita oylaması -> sırayla kahraman -> karşılaşma ----------
+async def secim_yay(room, sure=None):
+    S = room['secim']
+    if sure is not None:
+        S['bit'] = time.monotonic() + sure
+    ps = room['players']
+    sira = [{'id': i, 'team': ps[i]['team'], 'name': ps[i]['name'], 'hero': S['kilit'].get(i) or S['gecici'].get(i), 'kilit': i in S['kilit']} for i in S['sira'] if i in ps]
+    no = next((n for n, p in enumerate(sira) if not p['kilit']), len(sira)) if S['faz'] == 'kahraman' else 0
+    await broadcast({'t': 'secim', 'faz': S['faz'], 'kalan': round(max(0, S['bit'] - time.monotonic()), 1), 'no': no, 'sira': sira,
+                     'oy': room['oy'], 'harita': S.get('harita', -1)}, only=set(ps))
+
+
+async def secim_bekle(S, sure):
+    S['olay'].clear()
+    try:
+        await asyncio.wait_for(S['olay'].wait(), sure)
+    except asyncio.TimeoutError:
+        pass
+
+
+def secim_bitti_mi(room):
+    return room['state'] != 'secim' or rooms.get(room['code']) is not room or not room['players'] or (len(room['players']) < 2 and room['mod'] != 'test')
+
+
+async def secim_akisi(room):
+    try:
+        a = [i for i in room['order'] if i in room['players'] and room['players'][i]['team'] == 0]
+        b = [i for i in room['order'] if i in room['players'] and room['players'][i]['team'] == 1]
+        if rng.random() < .5:
+            a, b = b, a
+        sira = [i for k in range(max(len(a), len(b))) for g in (a, b) for i in g[k:k + 1]]
+        S = room['secim'] = {'faz': 'harita', 'sira': sira, 'no': 0, 'kilit': {}, 'gecici': {}, 'oyveren': set(), 'olay': asyncio.Event(), 'bit': 0}
+        await secim_yay(room, SECIM_HARITA)
+        await secim_bekle(S, SECIM_HARITA)
+        if secim_bitti_mi(room):
+            return await secim_iptal(room)
+        h = oda_haritasi(room, kura=True)
+        S['harita'] = h if h < HARITA_SAYI else rng.randrange(HARITA_SAYI)
+        S['faz'] = 'kahraman'
+        for no, cid in enumerate(sira):
+            S['no'] = no
+            if cid not in room['players']:
+                continue
+            await secim_yay(room, SECIM_KAHRAMAN)
+            bit = time.monotonic() + SECIM_KAHRAMAN
+            while cid in room['players'] and cid not in S['kilit'] and time.monotonic() < bit and not secim_bitti_mi(room):
+                await secim_bekle(S, bit - time.monotonic())
+            if secim_bitti_mi(room):
+                return await secim_iptal(room)
+            if cid not in room['players']:
+                continue
+            if cid not in S['kilit']:
+                alan = set(S['kilit'].values())
+                aday = [S['gecici'].get(cid), room['players'][cid]['hero']] + rng.sample(sorted(HEROES), len(HEROES))
+                S['kilit'][cid] = next(x for x in aday if x and x not in alan)
+            room['players'][cid]['hero'] = S['kilit'][cid]
+            if cid in clients:
+                clients[cid].hero = S['kilit'][cid]
+        S['faz'] = 'hazir'
+        S['no'] = len(sira)
+        await secim_yay(room, SECIM_HAZIR)
+        S['olay'].clear()
+        await secim_bekle(S, SECIM_HAZIR)
+        if secim_bitti_mi(room):
+            return await secim_iptal(room)
+        await maci_baslat(room, S['harita'])
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        print('[hata] seçim', repr(e))
+        await secim_iptal(room)
+
+
+async def secim_iptal(room):
+    room.pop('secim', None)
+    if room['state'] == 'secim':
+        room['state'] = 'lobby'
+    for p in room['players'].values():
+        p['ready'] = False
+    if room['players']:
+        await broadcast({'t': 'secimbitti', 'neden': 'Oyuncu ayrıldı, yeniden hazır verin.'}, only=set(room['players']))
+        await broadcast_room(room)
+    await broadcast_rooms()
+
+
+async def maci_baslat(room, harita):
+    room.pop('secim', None)
+    for p in room['players'].values():
+        p['ready'] = False
+    room['state'] = 'play'
+    ps = room_players(room)
+    mac = mac_basla(room)
+    await broadcast({'t': 'start', 'mod': room['mod'], 'harita': harita, 'tur': TUR_SAYI, 'target': mac['hedef'], 'time': mac['sure'], 'players': ps, 'room': room['code'], 'mac': mac['id'], 'puan': mac['puan']}, only=set(room['players'].keys()))
+    await broadcast_room(room)
+    await broadcast_rooms()
+
+
+# ---------- kolezyumda gerçek oyuncu düellosu: köydeki herkes izler ----------
+kolez = {'oda': None}
+
+
+def kolez_durum():
+    room = kolez['oda']
+    if not room:
+        return {'t': 'kolezyum', 'acik': False}
+    return {'t': 'kolezyum', 'acik': True, 'd': [{'id': p['id'], 'name': p['name'], 'hero': p['hero'], 'team': p['team']} for p in kolez['ps']], 'sayi': room['mac']['sayi'] if room.get('mac') else {}}
+
+
+async def kolez_baslat(a, b):
+    code = new_code()
+    room = {'code': code, 'host': a.id, 'state': 'lobby', 'mod': 'kolezyum', 'harita': 0, 'oy': {}, 'order': [a.id, b.id],
+            'players': {q.id: {'id': q.id, 'name': q.name, 'hero': q.hero, 'team': i, 'ready': True} for i, q in enumerate((a, b))}}
+    rooms[code] = room
+    a.room = b.room = code
+    kolez['oda'] = room
+    kolez['ps'] = [dict(p) for p in room_players(room)]
+    await maci_baslat(room, 99)
+    await broadcast(kolez_durum())
+
+
+async def kolez_bitir(mac, kazanan):
+    room = kolez['oda']
+    if not room or room.get('mac') is not mac:
+        return
+    kolez['oda'] = None
+    ad = next((p['name'] for p in kolez['ps'] if p['team'] == kazanan), None)
+    await broadcast({'t': 'kolezyum', 'acik': False, 'kazanan': kazanan, 'ad': ad})
+
+
 async def mac_cikti(mac, cid):
     """Oyuncu odadan ayrıldı ya da bağlantısı koptu. Takımı boşalırsa maç öteki takımın olur."""
     if not mac or mac['son'] or cid not in mac_kalan(mac):
@@ -358,6 +500,8 @@ def mac_sonucu(m):
 async def odadan_cik(c):
     mac = (rooms.get(c.room) or {}).get('mac') if c.room else None
     old = leave_room(c)
+    if old and old.get('secim'):
+        old['secim']['olay'].set()
     await mac_cikti(mac, c.id)
     return old
 
@@ -708,6 +852,8 @@ async def handle_client_msg(c, m):
         await send_wallet(c)
         await c.send(duel_public())
         await c.send(lig_public(c))
+        if kolez['oda']:
+            await c.send(kolez_durum())
         return
     if not c.hello:
         await c.ws.send_text(json.dumps({'t': 'err', 'msg': 'Önce merhaba de.'}, ensure_ascii=False))
@@ -765,7 +911,7 @@ async def handle_client_msg(c, m):
         c.hero = hero
         code = new_code()
         harita = harita_no(m.get('harita'))
-        room = {'code': code, 'host': c.id, 'state': 'lobby', 'mod': m['mod'] if m.get('mod') in ('takim', 'teke') else 'takim',
+        room = {'code': code, 'host': c.id, 'state': 'lobby', 'mod': m['mod'] if m.get('mod') in ('takim', 'teke', 'test') else 'takim',
                 'harita': harita, 'oy': {c.id: harita}, 'order': [c.id], 'players': {c.id: {'id': c.id, 'name': c.name, 'hero': hero, 'team': 0, 'ready': False}}}
         rooms[code] = room
         c.room = code
@@ -781,7 +927,7 @@ async def handle_client_msg(c, m):
         if not room:
             await c.ws.send_text(json.dumps({'t': 'err', 'msg': code + ' kodlu oda bulunamadı.'}, ensure_ascii=False))
             return
-        if room['state'] == 'play':
+        if room['state'] != 'lobby':
             await c.ws.send_text(json.dumps({'t': 'err', 'msg': 'Bu odada maç sürüyor.'}, ensure_ascii=False))
             return
         if len(room['players']) >= MODLAR[room['mod']]:
@@ -799,7 +945,7 @@ async def handle_client_msg(c, m):
         await broadcast_rooms()
     elif t == 'pick':
         room = rooms.get(c.room)
-        if not room or c.id not in room['players'] or room['state'] == 'play':
+        if not room or c.id not in room['players'] or room['state'] != 'lobby':
             return
         p = room['players'][c.id]
         if m.get('hero') in HEROES:
@@ -811,22 +957,40 @@ async def handle_client_msg(c, m):
         await broadcast_room(room)
     elif t == 'ready':
         room = rooms.get(c.room)
-        if not room or c.id not in room['players'] or room['state'] == 'play':
+        if not room or c.id not in room['players'] or room['state'] != 'lobby':
             return
         room['players'][c.id]['ready'] = bool(m.get('v'))
         await broadcast_room(room)
     elif t == 'harita':
         room = rooms.get(c.room)
-        if not room or c.id not in room['players'] or room['state'] == 'play':
-            return
-        if room['host'] != c.id:
-            await c.send({'t': 'err', 'msg': 'Haritayı oda sahibi seçer.'})
+        S = (room or {}).get('secim')
+        if not room or c.id not in room['players'] or room['state'] == 'play' or (room['state'] == 'secim' and (not S or S['faz'] != 'harita')):
             return
         room['oy'][c.id] = harita_no(m.get('v'), oda_haritasi(room))
+        if room['state'] == 'secim':
+            S['oyveren'].add(c.id)
+            await secim_yay(room)
+            if S['oyveren'] >= set(room['players']):
+                S['olay'].set()
+            return
         await broadcast_room(room)
+    elif t == 'sec':
+        room = rooms.get(c.room)
+        S = (room or {}).get('secim')
+        if not room or room['state'] != 'secim' or not S or S['faz'] != 'kahraman' or S['no'] >= len(S['sira']) or S['sira'][S['no']] != c.id:
+            return
+        h = m.get('hero')
+        if h not in HEROES or h in S['kilit'].values():
+            return
+        S['gecici'][c.id] = h
+        if m.get('kilit'):
+            S['kilit'][c.id] = h
+            S['olay'].set()
+        else:
+            await secim_yay(room)
     elif t == 'mod':
         room = rooms.get(c.room)
-        if not room or room['host'] != c.id or room['state'] == 'play' or m.get('v') not in ('takim', 'teke') or m['v'] == room['mod']:
+        if not room or room['host'] != c.id or room['state'] != 'lobby' or m.get('v') not in ('takim', 'teke', 'test') or m['v'] == room['mod']:
             return
         if len(room['players']) > MODLAR[m['v']]:
             await c.send({'t': 'err', 'msg': '1v1 için odada en fazla 2 savaşçı olmalı.'})
@@ -845,10 +1009,10 @@ async def handle_client_msg(c, m):
         if room['host'] != c.id:
             await c.ws.send_text(json.dumps({'t': 'err', 'msg': 'Savaşı yalnızca oda sahibi başlatabilir.'}, ensure_ascii=False))
             return
-        if len(room['players']) < 2:
+        if len(room['players']) < 2 and room['mod'] != 'test':
             await c.ws.send_text(json.dumps({'t': 'err', 'msg': 'Başlamak için en az 2 savaşçı gerekli.'}, ensure_ascii=False))
             return
-        if room['state'] == 'play':
+        if room['state'] != 'lobby':
             return
         eksik = hazir_olmayan(room)
         if eksik:
@@ -857,21 +1021,14 @@ async def handle_client_msg(c, m):
         ps = room_players(room)
         n0 = sum(1 for p in ps if p['team'] == 0)
         n1 = sum(1 for p in ps if p['team'] == 1)
-        if n0 == 0 or n1 == 0 or abs(n0 - n1) > 1:
+        if room['mod'] != 'test' and (n0 == 0 or n1 == 0 or abs(n0 - n1) > 1):
             # takımları dengeli dağıt (host mavi başlar)
             order = [room['host']] + [pid for pid in room['order'] if pid != room['host']]
             for i, pid in enumerate(order):
                 room['players'][pid]['team'] = i % 2
             await broadcast_room(room)
-        for p in room['players'].values():
-            p['ready'] = False
-        room['state'] = 'play'
-        ps = room_players(room)
-        harita = oda_haritasi(room)
-        if harita >= HARITA_SAYI:
-            harita = rng.randrange(HARITA_SAYI)
-        mac = mac_basla(room)
-        await broadcast({'t': 'start', 'mod': room['mod'], 'harita': harita, 'tur': TUR_SAYI, 'target': MATCH_TARGET, 'time': MATCH_TIME, 'players': ps, 'room': room['code'], 'mac': mac['id'], 'puan': mac['puan']}, only=set(room['players'].keys()))
+        room['state'] = 'secim'
+        room['is'] = asyncio.create_task(secim_akisi(room))
         await broadcast_room(room)
         await broadcast_rooms()
     elif t == 'reset':
@@ -885,6 +1042,26 @@ async def handle_client_msg(c, m):
             p['ready'] = False
         await broadcast_room(room)
         await broadcast_rooms()
+    elif t == 'meydan':
+        q = clients.get(m.get('to'))
+        if not q or q is c or q.room or c.room or kolez['oda']:
+            await c.send({'t': 'meydanred', 'neden': 'Kumda başka bir düello var.' if kolez['oda'] else 'Bu gezgin şu an uygun değil.'})
+            return
+        c.meydan = (q.id, time.monotonic())
+        await q.send({'t': 'meydan', 'from': c.id, 'name': c.name, 'hero': c.hero})
+    elif t == 'meydanyanit':
+        q = clients.get(m.get('to'))
+        son = getattr(q, 'meydan', None) if q else None
+        if not son or son[0] != c.id or time.monotonic() - son[1] > 40:
+            return
+        q.meydan = None
+        if not m.get('v'):
+            await q.send({'t': 'meydanred', 'neden': c.name + ' meydan okumanı geri çevirdi.'})
+        elif q.room or c.room or kolez['oda']:
+            for z in (q, c):
+                await z.send({'t': 'meydanred', 'neden': 'Kum şu an dolu.'})
+        else:
+            await kolez_baslat(q, c)
     elif t == 'leave':
         old = await odadan_cik(c)
         await c.ws.send_text(json.dumps({'t': 'left'}, ensure_ascii=False))
@@ -896,6 +1073,8 @@ async def handle_client_msg(c, m):
         room = rooms.get(c.room)
         if not room or c.id not in room['players']:
             return
+        if kolez['oda'] is room and isinstance(m.get('d'), dict) and m['d'].get('k') in ('st', 'yap', 'oku'):
+            await broadcast({'t': 'kolezde', 'from': c.id, 'd': m['d']}, only={i for i, q in clients.items() if not q.room})
         data = {'t': 'relay', 'from': c.id, 'room': room['code'], 'd': m.get('d')}
         await broadcast(data, only=set(room['players'].keys()), skip={c.id})
         d = m.get('d')

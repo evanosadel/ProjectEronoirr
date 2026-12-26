@@ -1,4 +1,4 @@
-﻿SHADOW TOURNAMENT v8.5
+﻿SHADOW TOURNAMENT v9
 
 Oyunu açmak
 1. Zip dosyasına sağ tıkla ve hepsini bir klasöre çıkar. Zip'in içinden açarsan sesler gelmez.
@@ -6,21 +6,30 @@ Oyunu açmak
 Oyun yavaşsa: Ayarlar > Yüksek grafik seçeneğini kapat.
 
 Tuşlar
-Dövüş: Q W E R temel yetenekler, Z X C V F G T özel yetenekler, BOŞLUK sıyrılma, 1 can iksiri, 2 mana iksiri, S dur, fare tekerleği yakınlaştırma.
+Dövüş: Q W E R temel yetenekler, Z X C V F G T özel yetenekler, BOŞLUK sıyrılma, 1 can iksiri, 2 mana iksiri, A + sol tık yürürken saldır (A menzili gösterir), S dur, fare tekerleği yakınlaştırma.
 Köy: WASD yürü, F konuş ya da gir, Esc kapat. Başında ! olan köylü görev verir, ? olan ödülünü bekletir.
 Kolezyum: köyün batı kapısı ya da "Kolezyum" düğmesi. Hareketler 1-9 ve 0. Tribünde F ile otur ve düelloyu izle.
+Kahraman komut almadan vurmaz: düşmana tıkla ya da A + sol tık kullan.
+Kule: Kolay, Normal, Kâbus. Kat aralarında dükkân açılır, BOŞLUK sonraki kata çıkarır.
+Gölge Fetih: üssünde B ile dükkân, iksirler orada satılır.
 Karşı eşyalar: maçta satın aldığın karşı eşyayı 3, 4 ve 5 ile kullan.
+Tutorial: ana menünün altında. Canlı alıştırma ve on iki kısa sayfa.
+Arayüz: maçta Esc > Arayüzü düzenle (taşı, büyüt, yetenek yerini değiştir) ve Tuşları değiştir.
+Kombo: mavi çizgili yetenek açar, sarı sürdürür, kırmızı bitirir.
+Açık dünya (deneme): WASD yürü, Shift koş, 1 kurt, 2 ejder, Boşluk yüksel, C alçal, sol tık vur, Q ağır vuruş, M harita.
+Kolezyumda gerçek oyuncu: aynı sunucudayken köyde Meydan oku. Tribünde F ile oturup dövüşçünün gözünden izleyebilirsin.
 Liderlik: köydeki "Liderlik" düğmesi. Puan bu bilgisayarda ya da kendi sunucunda tutulur, herkese açık bir liste değildir.
 
 Arkadaşlarla çevrimiçi oyun (Python 3 gerekir)
 Bu klasörde: python server.py
 Sonra tarayıcıda: http://localhost:8765/
-Çevrimiçi Oyna > oda kur ya da kodla katıl. Haritayı oda sahibi seçer, herkes Hazır verince başlar. Takım savaşı ve 10 turluk 1v1 var.
+Çevrimiçi Oyna > oda kur ya da kodla katıl. Herkes Hazır verince harita oylanır, sonra sırayla kahraman seçilir. Takım savaşı, 10 turluk 1v1 ve test odası var.
 
 Bilinen eksikler
 - Akıcılık gerçek bir ekran kartında ölçülmedi. Takılırsa Yüksek grafik seçeneğini kapat.
 - Telefonda denenmedi, bilgisayar için hazırlandı.
 - Ejderha avlusundaki, zincirleri tutan iki taş devin modeli eski.
+- Açık dünya bir deneme: tek kişilik, binekler oyundaki eski modeller, dövüş basit.
 - Avluda "Ejderhayı izle" düğmesi kahramanın üstünde duruyor.
 - Kahraman dengesi ve karşı hamleler yalnızca bot maçlarıyla ayarlandı.
 - Çevrimiçi oynarken herkes ve sunucu aynı sürümü kullanmalı, eski sürümlerle uyuşmaz. Çevrimiçi mod yalnızca Arena; Gölge Fetih çevrimdışı.

@@ -23,6 +23,12 @@ MAX_PLAYERS = 6
 MATCH_TARGET = 5
 MATCH_TIME = int(os.environ.get('GOLGE_MAC_SURE', '180'))
 MATCH_VOID = float(os.environ.get('GOLGE_MAC_SAYILMAZ', '60'))   # bundan kısa süren maçta terk puan yazdırmaz (karsi_hamle.json · puan.terkSayilmaz)
+HARITA_SAYI = 8            # 0-7 arena haritaları; 8 = rastgele (oyundaki menüyle aynı numaralar)
+MODLAR = {'takim': MAX_PLAYERS, 'teke': 2}   # oda türü -> en çok oyuncu; 'teke' 10 turluk 1v1
+TUR_SAYI = 10
+TUR_PUAN = {10: 3}         # son tur 3 puan, ötekiler 1
+# 1v1 süreleri: hazırlık, geri sayım, dövüş, tur arası (saniye)
+TEKE_DUKKAN, TEKE_SAYIM, TEKE_DOVUS, TEKE_ARA = [float(x) for x in os.environ.get('GOLGE_TEKE', '30,2.2,80,2.6').split(',')]
 HUB_BOUNDS = (-190.0, 51.0, -84.0, 54.0)
 
 mimetypes.add_type('application/javascript', '.js')
@@ -115,14 +121,31 @@ def room_players(room):
 
 
 def room_public(room):
-    return {'code': room['code'], 'host': room['host'], 'state': room['state'], 'players': room_players(room)}
+    return {'code': room['code'], 'host': room['host'], 'state': room['state'], 'players': room_players(room),
+            'mod': room['mod'], 'harita': oda_haritasi(room), 'oy': room['oy'], 'enCok': MODLAR[room['mod']]}
+
+
+def oda_haritasi(room):
+    """Maçta oynanacak harita. Seçimler oyuncu başına 'oy' içinde tutulur; şimdilik yalnız oda sahibininki geçer.
+    Harita oylaması geldiğinde yalnız bu işlev ve 'harita' iletisindeki sahip denetimi değişecek."""
+    room['harita'] = room['oy'].get(room['host'], room['harita'])
+    return room['harita']
+
+
+def harita_no(v, yoksa=0):
+    return v if type(v) is int and 0 <= v <= HARITA_SAYI else yoksa
+
+
+def hazir_olmayan(room):
+    """Oda sahibi başlatarak hazır olduğunu söylemiş olur; ötekilerin hepsi hazır olmalı."""
+    return [p for p in room_players(room) if p['id'] != room['host'] and not p['ready']]
 
 
 def rooms_public():
     out = []
     for r in rooms.values():
         ps = room_players(r)
-        out.append({'code': r['code'], 'state': r['state'], 'count': len(ps), 'names': [p['name'] for p in ps]})
+        out.append({'code': r['code'], 'state': r['state'], 'mod': r['mod'], 'enCok': MODLAR[r['mod']], 'count': len(ps), 'names': [p['name'] for p in ps]})
     return out
 
 
@@ -178,6 +201,8 @@ def leave_room(c):
     if not room:
         return
     room['players'].pop(c.id, None)
+    oda_haritasi(room)      # sahip ayrılıyorsa seçtiği harita kalsın
+    room['oy'].pop(c.id, None)
     if c.id in room['order']:
         room['order'].remove(c.id)
     if not room['players']:
@@ -202,14 +227,14 @@ def mac_basla(room):
     ps = room_players(room)
     wid = [clients[p['id']].wid for p in ps if p['id'] in clients]
     mac = {'id': secrets.token_hex(8), 'team': {p['id']: p['team'] for p in ps}, 'sayi': {p['id']: [0, 0] for p in ps},
-           'cikan': {}, 't0': time.monotonic(), 'son': None,
+           'cikan': {}, 'mod': room['mod'], 't0': time.monotonic(), 'son': None,
            # aynı tarayıcının iki sekmesi birbirine puan kazandıramaz
            'puan': None not in wid and len(set(wid)) == len(ps)}
     maclar[mac['id']] = mac
     while len(maclar) > MAC_SAKLA:
         maclar.pop(next(iter(maclar)))
     room['mac'] = mac
-    mac['saat'] = asyncio.create_task(mac_saati(mac))
+    mac['saat'] = asyncio.create_task(teke_akisi(mac) if mac['mod'] == 'teke' else mac_saati(mac))
     return mac
 
 
@@ -226,15 +251,21 @@ async def mac_saati(mac):
 async def mac_bitir(mac, kazanan, neden):
     if mac['son']:
         return
-    sayilir = mac['puan'] and (neden != 'ayrildi' or time.monotonic() - mac['t0'] >= MATCH_VOID)
+    sayilir = mac['puan'] and neden != 'hata' and (neden != 'ayrildi' or time.monotonic() - mac['t0'] >= MATCH_VOID)
     mac['son'] = {'t': 'macson', 'id': mac['id'], 'kazanan': kazanan, 'neden': neden, 'sayi': mac['sayi'], 'puan': sayilir}
-    if neden != 'sure':
+    if mac['saat'] is not asyncio.current_task():
         mac['saat'].cancel()
     await broadcast(mac['son'], only=mac_kalan(mac))
 
 
-async def mac_oldu(mac, olen, by):
+async def mac_oldu(mac, olen, by, tn=None):
     if mac['son'] or olen not in mac_kalan(mac):
+        return
+    if mac['mod'] == 'teke':
+        if mac.get('faz') == 'dovus' and tn == mac['tur'] and olen not in mac['olen']:
+            mac['olen'].append(olen)
+            mac['sayi'][olen][1] += 1
+            mac['olay'].set()
         return
     mac['sayi'][olen][1] += 1
     sayildi = isinstance(by, str) and by in mac['team'] and mac['team'][by] != mac['team'][olen]
@@ -244,6 +275,57 @@ async def mac_oldu(mac, olen, by):
                      'kalan': round(MATCH_TIME - (time.monotonic() - mac['t0']), 1)}, only=mac_kalan(mac))
     if sayildi and mac['sayi'][by][0] >= MATCH_TARGET:
         await mac_bitir(mac, mac['team'][by], 'hedef')
+
+
+# ---------- 10 turluk 1v1: hazırlık -> dövüş -> sonuç; turu ve maçı kimin kazandığını sunucu söyler ----------
+async def teke_yay(mac, faz, **ek):
+    mac['faz'] = faz
+    await broadcast(dict({'t': 'tur', 'id': mac['id'], 'faz': faz, 'no': mac['tur'], 'sayi': mac['sayi']}, **ek), only=mac_kalan(mac))
+
+
+async def teke_bekle(mac, sure):
+    try:
+        await asyncio.wait_for(mac['olay'].wait(), sure)
+    except asyncio.TimeoutError:
+        pass
+
+
+async def teke_akisi(mac):
+    try:
+        a, b = mac['team']
+        for no in range(1, TUR_SAYI + 1):
+            mac.update(tur=no, hazir=set(), olay=asyncio.Event())
+            await teke_yay(mac, 'dukkan', kalan=TEKE_DUKKAN)
+            await teke_bekle(mac, TEKE_DUKKAN)
+            mac.update(olen=[], can={}, olay=asyncio.Event())
+            await teke_yay(mac, 'dovus', sayim=TEKE_SAYIM, kalan=TEKE_DOVUS)
+            await teke_bekle(mac, TEKE_SAYIM + TEKE_DOVUS)
+            if mac['olen']:
+                await asyncio.sleep(.4)     # aynı anda düşenler berabere sayılsın
+                neden, kazanan = 'olum', None if len(mac['olen']) > 1 else b if a in mac['olen'] else a
+            else:
+                ca, cb = mac['can'].get(a, 1.0), mac['can'].get(b, 1.0)
+                neden, kazanan = 'sure', None if abs(ca - cb) < .01 else a if ca > cb else b
+            if kazanan:
+                mac['sayi'][kazanan][0] += TUR_PUAN.get(no, 1)
+            await teke_yay(mac, 'bitti', kazanan=kazanan, neden=neden)
+            await asyncio.sleep(TEKE_ARA)
+        k = mac['sayi'][a][0] - mac['sayi'][b][0]
+        await mac_bitir(mac, -1 if k == 0 else mac['team'][a if k > 0 else b], 'tur')
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        print('[hata] 1v1 akışı', repr(e))
+        await mac_bitir(mac, -1, 'hata')
+
+
+async def teke_hazir(mac, cid):
+    if not mac or mac['son'] or mac.get('faz') != 'dukkan' or cid not in mac_kalan(mac):
+        return
+    mac['hazir'].add(cid)
+    await broadcast({'t': 'turhazir', 'id': mac['id'], 'kim': sorted(mac['hazir'])}, only=mac_kalan(mac))
+    if mac['hazir'] >= mac_kalan(mac):
+        mac['olay'].set()
 
 
 async def mac_cikti(mac, cid):
@@ -389,6 +471,33 @@ async def set_puan(c, m):
     for q in list(clients.values()):
         if q.hello:
             await q.send(lig_public(q))
+
+
+async def ad_degistir(c, ad):
+    """Görünen ad bağlıyken değişti: oda, köy ve liderlik listesi aynı adı göstersin."""
+    global hub_dirty
+    ad = temiz_ad(ad)
+    if not ad or ad == c.name:
+        return
+    c.name = ad
+    hub_dirty = True
+    room = rooms.get(c.room)
+    if room and c.id in room['players']:
+        room['players'][c.id]['name'] = ad
+        await broadcast_room(room)
+        await broadcast_rooms()
+    satir = [lig[k][c.wid] for k in LIG_MOD if c.wid in lig[k]]
+    if satir:
+        for q in satir:
+            q['ad'] = ad
+        save_lig()
+        for q in list(clients.values()):
+            if q.hello:
+                await q.send(lig_public(q))
+
+
+def temiz_ad(v):
+    return re.sub(r'[<>&"\']', '', str(v or '')).strip()[:16]
 
 
 def attach_wallet(c, m):
@@ -587,7 +696,7 @@ async def handle_client_msg(c, m):
         return
     t = m.get('t')
     if t == 'hello':
-        name = str(m.get('name') or '').strip()[:16] or ('Gezgin' + c.id[:3].upper())
+        name = temiz_ad(m.get('name')) or ('Gezgin' + c.id[:3].upper())
         hero = m.get('hero') if m.get('hero') in HEROES else 'ruzgar'
         c.name = name
         c.hero = hero
@@ -623,6 +732,8 @@ async def handle_client_msg(c, m):
                 if k in c.look and not owns(c, k, c.look[k]):
                     del c.look[k]
             hub_dirty = True
+    elif t == 'ad':
+        await ad_degistir(c, m.get('name'))
     elif t == 'macne':
         await c.send(mac_sonucu(m))
     elif t == 'puan':
@@ -653,7 +764,9 @@ async def handle_client_msg(c, m):
         hero = m.get('hero') if m.get('hero') in HEROES else c.hero
         c.hero = hero
         code = new_code()
-        room = {'code': code, 'host': c.id, 'state': 'lobby', 'order': [c.id], 'players': {c.id: {'id': c.id, 'name': c.name, 'hero': hero, 'team': 0, 'ready': False}}}
+        harita = harita_no(m.get('harita'))
+        room = {'code': code, 'host': c.id, 'state': 'lobby', 'mod': m['mod'] if m.get('mod') in ('takim', 'teke') else 'takim',
+                'harita': harita, 'oy': {c.id: harita}, 'order': [c.id], 'players': {c.id: {'id': c.id, 'name': c.name, 'hero': hero, 'team': 0, 'ready': False}}}
         rooms[code] = room
         c.room = code
         await c.ws.send_text(json.dumps({'t': 'room', 'room': room_public(room)}, ensure_ascii=False))
@@ -671,8 +784,8 @@ async def handle_client_msg(c, m):
         if room['state'] == 'play':
             await c.ws.send_text(json.dumps({'t': 'err', 'msg': 'Bu odada maç sürüyor.'}, ensure_ascii=False))
             return
-        if len(room['players']) >= MAX_PLAYERS:
-            await c.ws.send_text(json.dumps({'t': 'err', 'msg': 'Oda dolu (en fazla 6 savaşçı).'}, ensure_ascii=False))
+        if len(room['players']) >= MODLAR[room['mod']]:
+            await c.ws.send_text(json.dumps({'t': 'err', 'msg': 'Oda dolu (en fazla %d savaşçı).' % MODLAR[room['mod']]}, ensure_ascii=False))
             return
         hero = m.get('hero') if m.get('hero') in HEROES else c.hero
         c.hero = hero
@@ -698,10 +811,33 @@ async def handle_client_msg(c, m):
         await broadcast_room(room)
     elif t == 'ready':
         room = rooms.get(c.room)
-        if not room or c.id not in room['players']:
+        if not room or c.id not in room['players'] or room['state'] == 'play':
             return
         room['players'][c.id]['ready'] = bool(m.get('v'))
         await broadcast_room(room)
+    elif t == 'harita':
+        room = rooms.get(c.room)
+        if not room or c.id not in room['players'] or room['state'] == 'play':
+            return
+        if room['host'] != c.id:
+            await c.send({'t': 'err', 'msg': 'Haritayı oda sahibi seçer.'})
+            return
+        room['oy'][c.id] = harita_no(m.get('v'), oda_haritasi(room))
+        await broadcast_room(room)
+    elif t == 'mod':
+        room = rooms.get(c.room)
+        if not room or room['host'] != c.id or room['state'] == 'play' or m.get('v') not in ('takim', 'teke') or m['v'] == room['mod']:
+            return
+        if len(room['players']) > MODLAR[m['v']]:
+            await c.send({'t': 'err', 'msg': '1v1 için odada en fazla 2 savaşçı olmalı.'})
+            return
+        room['mod'] = m['v']
+        for p in room['players'].values():      # hazır verenler başka bir maç türüne hazır demişti
+            p['ready'] = False
+        await broadcast_room(room)
+        await broadcast_rooms()
+    elif t == 'turhazir':
+        await teke_hazir((rooms.get(c.room) or {}).get('mac') if c.room else None, c.id)
     elif t == 'start':
         room = rooms.get(c.room)
         if not room or c.id not in room['players']:
@@ -713,6 +849,10 @@ async def handle_client_msg(c, m):
             await c.ws.send_text(json.dumps({'t': 'err', 'msg': 'Başlamak için en az 2 savaşçı gerekli.'}, ensure_ascii=False))
             return
         if room['state'] == 'play':
+            return
+        eksik = hazir_olmayan(room)
+        if eksik:
+            await c.send({'t': 'err', 'msg': 'Hazır olmayan var: ' + ', '.join(p['name'] for p in eksik)})
             return
         ps = room_players(room)
         n0 = sum(1 for p in ps if p['team'] == 0)
@@ -727,8 +867,11 @@ async def handle_client_msg(c, m):
             p['ready'] = False
         room['state'] = 'play'
         ps = room_players(room)
+        harita = oda_haritasi(room)
+        if harita >= HARITA_SAYI:
+            harita = rng.randrange(HARITA_SAYI)
         mac = mac_basla(room)
-        await broadcast({'t': 'start', 'target': MATCH_TARGET, 'time': MATCH_TIME, 'players': ps, 'room': room['code'], 'mac': mac['id'], 'puan': mac['puan']}, only=set(room['players'].keys()))
+        await broadcast({'t': 'start', 'mod': room['mod'], 'harita': harita, 'tur': TUR_SAYI, 'target': MATCH_TARGET, 'time': MATCH_TIME, 'players': ps, 'room': room['code'], 'mac': mac['id'], 'puan': mac['puan']}, only=set(room['players'].keys()))
         await broadcast_room(room)
         await broadcast_rooms()
     elif t == 'reset':
@@ -756,8 +899,15 @@ async def handle_client_msg(c, m):
         data = {'t': 'relay', 'from': c.id, 'room': room['code'], 'd': m.get('d')}
         await broadcast(data, only=set(room['players'].keys()), skip={c.id})
         d = m.get('d')
-        if isinstance(d, dict) and d.get('k') == 'oldum' and room.get('mac'):
-            await mac_oldu(room['mac'], c.id, d.get('by'))
+        mac = room.get('mac')
+        if not isinstance(d, dict) or not mac:
+            return
+        if d.get('k') == 'oldum':
+            await mac_oldu(mac, c.id, d.get('by'), d.get('tn'))
+        elif d.get('k') == 'st' and mac.get('faz') == 'dovus' and d.get('tn') == mac['tur']:
+            hp, mhp = d.get('hp'), d.get('mhp')     # süre dolarsa turu canı çok kalan alır
+            if type(hp) in (int, float) and type(mhp) in (int, float) and mhp > 0:
+                mac['can'][c.id] = max(0.0, min(1.0, hp / mhp))
 
 
 async def ws_session(ws, first=b''):

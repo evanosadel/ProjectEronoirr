@@ -1027,8 +1027,16 @@ async def handle_client_msg(c, m):
             for i, pid in enumerate(order):
                 room['players'][pid]['team'] = i % 2
             await broadcast_room(room)
-        room['state'] = 'secim'
-        room['is'] = asyncio.create_task(secim_akisi(room))
+        room.pop('secim', None)
+        for p in room['players'].values():
+            p['ready'] = False
+        room['state'] = 'play'
+        ps = room_players(room)
+        harita = oda_haritasi(room)
+        if harita >= HARITA_SAYI:
+            harita = rng.randrange(HARITA_SAYI)
+        mac = mac_basla(room)
+        await broadcast({'t': 'start', 'mod': room['mod'], 'harita': harita, 'tur': TUR_SAYI, 'target': mac['hedef'], 'time': mac['sure'], 'players': ps, 'room': room['code'], 'mac': mac['id'], 'puan': mac['puan']}, only=set(room['players'].keys()))
         await broadcast_room(room)
         await broadcast_rooms()
     elif t == 'reset':
